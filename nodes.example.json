@@ -1,0 +1,15 @@
+{
+  "default_port": 8765,
+  "nodes": {
+    "workstation": {
+      "host": "workstation.tailnet-name.ts.net",
+      "port": 8765,
+      "description": "Main Linux workstation with GPU"
+    },
+    "mac-mini": {
+      "host": "100.64.0.12",
+      "port": 8765,
+      "description": "macOS build node"
+    }
+  }
+}

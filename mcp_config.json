@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "gemini-dispatch": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_DIR}/coordinator/mcp_server.py"
+      ],
+      "env": {
+        "GEMINI_DISPATCH_PORT": "8765"
+      }
+    }
+  }
+}
