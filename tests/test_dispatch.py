@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 from http.server import ThreadingHTTPServer
+import base64
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener
 
 _DIRECT_OPENER = build_opener(ProxyHandler({}))
@@ -25,6 +29,7 @@ sys.path.insert(0, str(ROOT_DIR / "worker"))
 sys.path.insert(0, str(ROOT_DIR / "coordinator"))
 
 import mcp_server  # noqa: E402
+import web_mcp_server  # noqa: E402
 import worker_server  # noqa: E402
 
 
@@ -180,7 +185,14 @@ class TestGeminiDispatch(unittest.TestCase):
                     "TailscaleIPs": ["100.64.0.2"],
                     "OS": "linux",
                     "Online": False,
-                }
+                },
+                "nodekey:funnel": {
+                    "HostName": "funnel-ingress-node",
+                    "DNSName": "",
+                    "TailscaleIPs": ["fd7a:115c:a1e0::1"],
+                    "OS": "",
+                    "Online": True,
+                },
             },
         }
         coord = mcp_server.DispatchCoordinator(nodes_file=str(self.nodes_file))
@@ -209,6 +221,7 @@ class TestGeminiDispatch(unittest.TestCase):
             )
             payload = json.loads(nodes_resp["result"]["content"][0]["text"])
             by_name = {n["name"]: n for n in payload["nodes"]}
+            self.assertNotIn("funnel-ingress-node", by_name)
             self.assertTrue(by_name["test-node"]["worker_reachable"])
             self.assertFalse(by_name["offline-box"]["worker_reachable"])
 
@@ -358,6 +371,253 @@ class TestGeminiDispatch(unittest.TestCase):
                 self.assertIn("text/html", resp.headers.get("Content-Type", ""))
                 body = resp.read().decode("utf-8")
                 self.assertIn("Gemini Dispatch Worker", body)
+
+
+class TestWebMcpServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmpdir.name)
+        self.nodes_file = self.tmp_path / "nodes.json"
+        self.nodes_file.write_text(
+            json.dumps({"default_port": 8765, "nodes": {}}), encoding="utf-8"
+        )
+        self.oauth = web_mcp_server.OAuthState(
+            data_dir=self.tmp_path / "state",
+            base_url="https://example.ts.net",
+            prefix="/dispatch",
+        )
+        coord = mcp_server.DispatchCoordinator(nodes_file=str(self.nodes_file))
+        proto = mcp_server.MCPProtocol(coord)
+        self.server = web_mcp_server.create_server("127.0.0.1", 0, self.oauth, proto)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmpdir.cleanup()
+
+    def test_oauth_flow_refresh_reuse_and_mcp_roundtrip(self) -> None:
+        # 1. Discovery endpoints
+        for path in (
+            "/.well-known/oauth-protected-resource/dispatch/mcp",
+            "/.well-known/oauth-authorization-server/dispatch",
+            "/.well-known/oauth-authorization-server/dispatch/mcp",
+        ):
+            status, data = http_call(f"http://127.0.0.1:{self.port}{path}")
+            self.assertEqual(status, 200)
+            self.assertTrue(data)
+
+        # 2. Unauthenticated POST /dispatch/mcp closes connection cleanly with 401
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(
+            "POST",
+            "/dispatch/mcp",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+        self.assertIn("resource_metadata=", resp.getheader("WWW-Authenticate", ""))
+
+        # 3. Dynamic Client Registration
+        status, client = http_call(
+            f"http://127.0.0.1:{self.port}/dispatch/register",
+            method="POST",
+            payload={
+                "client_name": "Gemini Test",
+                "redirect_uris": [
+                    "https://oauth-redirect.googleusercontent.com/r/test-app"
+                ],
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+        )
+        self.assertEqual(status, 201)
+        client_id = client["client_id"]
+        client_secret = client["client_secret"]
+
+        # Disallowed redirect URI must be rejected
+        bad_status, _ = http_call(
+            f"http://127.0.0.1:{self.port}/dispatch/register",
+            method="POST",
+            payload={
+                "client_name": "Evil",
+                "redirect_uris": ["https://evil.example/cb"],
+            },
+        )
+        self.assertEqual(bad_status, 400)
+
+        # 4. Authorize -> Consent -> Authorization Code -> Token
+        verifier = "verifier_" + ("a" * 45)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        auth_qs = urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": client["redirect_uris"][0],
+                "scope": "dispatch mcp",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "xyz",
+            }
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", f"/dispatch/authorize?{auth_qs}")
+        auth_resp = conn.getresponse()
+        auth_resp.read()
+        self.assertEqual(auth_resp.status, 302)
+        consent_loc = auth_resp.getheader("Location", "")
+        txn_id = parse_qs(urlparse(consent_loc).query)["txn_id"][0]
+
+        form_body = urlencode(
+            {
+                "txn_id": txn_id,
+                "action": "approve",
+                "passphrase": self.oauth.admin_secret,
+            }
+        )
+        conn.request(
+            "POST",
+            "/dispatch/consent",
+            body=form_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        consent_resp = conn.getresponse()
+        consent_resp.read()
+        conn.close()
+        self.assertEqual(consent_resp.status, 303)
+        redir_qs = parse_qs(urlparse(consent_resp.getheader("Location", "")).query)
+        code = redir_qs["code"][0]
+        self.assertEqual(redir_qs["iss"][0], "https://example.ts.net/dispatch")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        tok_body = urlencode(
+            {
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": code,
+                "redirect_uri": client["redirect_uris"][0],
+                "code_verifier": verifier,
+            }
+        )
+        conn.request(
+            "POST",
+            "/dispatch/token",
+            body=tok_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        tok_resp = conn.getresponse()
+        tok1 = json.loads(tok_resp.read().decode("utf-8"))
+        self.assertEqual(tok_resp.status, 200)
+
+        # 5. Refresh token rotation must NOT invalidate previous refresh token
+        # (prevents dropped/raced refreshes from bricking clients).
+        for _ in range(2):
+            r_body = urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": tok1["refresh_token"],
+                }
+            )
+            conn.request(
+                "POST",
+                "/dispatch/token",
+                body=r_body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            r_resp = conn.getresponse()
+            tok2 = json.loads(r_resp.read().decode("utf-8"))
+            self.assertEqual(r_resp.status, 200)
+            self.assertIn("access_token", tok2)
+
+        # Explicit /revoke still invalidates the revoked token
+        conn.request(
+            "POST",
+            "/dispatch/revoke",
+            body=urlencode({"token": tok2["refresh_token"]}),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        rev_resp = conn.getresponse()
+        rev_resp.read()
+        self.assertEqual(rev_resp.status, 200)
+        conn.request(
+            "POST",
+            "/dispatch/token",
+            body=urlencode(
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": tok2["refresh_token"],
+                }
+            ),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        rev_check = conn.getresponse()
+        rev_check.read()
+        conn.close()
+        self.assertEqual(rev_check.status, 400)
+
+        # 6. Authenticated MCP initialize + tools/list
+        status, init_data = http_call(
+            f"http://127.0.0.1:{self.port}/dispatch/mcp",
+            method="POST",
+            payload={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"},
+            },
+            headers={"Authorization": f"Bearer {tok1['access_token']}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(init_data["result"]["serverInfo"]["name"], "gemini-dispatch")
+
+        status, tools_data = http_call(
+            f"http://127.0.0.1:{self.port}/dispatch/mcp",
+            method="POST",
+            payload={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers={"Authorization": f"Bearer {tok1['access_token']}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(tools_data["result"]["tools"])
+
+    def test_root_prefix_discovery_and_health(self) -> None:
+        root_oauth = web_mcp_server.OAuthState(
+            data_dir=self.tmp_path / "root_state",
+            base_url="https://example.ts.net",
+            prefix="",
+        )
+        coord = mcp_server.DispatchCoordinator(nodes_file=str(self.nodes_file))
+        proto = mcp_server.MCPProtocol(coord)
+        srv = web_mcp_server.create_server("127.0.0.1", 0, root_oauth, proto)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for path in (
+                "/health",
+                "/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-protected-resource/mcp",
+                "/.well-known/oauth-authorization-server",
+            ):
+                status, data = http_call(f"http://127.0.0.1:{port}{path}")
+                self.assertEqual(status, 200)
+                self.assertTrue(data)
+            self.assertEqual(root_oauth.resource, "https://example.ts.net/mcp")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

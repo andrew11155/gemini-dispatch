@@ -74,6 +74,13 @@ def get_tailscale_status() -> dict[str, Any] | None:
     return None
 
 
+def _format_url_host(host: str) -> str:
+    """Bracket raw IPv6 literals when formatting http://host:port URLs."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
 def _http_json(
     url: str,
     method: str = "GET",
@@ -137,6 +144,8 @@ class DispatchCoordinator:
 
             for role, entry in entries:
                 hostname = (entry.get("HostName") or "").strip()
+                if hostname == "funnel-ingress-node":
+                    continue
                 dns_name = (entry.get("DNSName") or "").rstrip(".")
                 ips = entry.get("TailscaleIPs") or []
                 ipv4 = next((ip for ip in ips if ":" not in ip), ips[0] if ips else "")
@@ -182,7 +191,7 @@ class DispatchCoordinator:
             result["worker_status"] = "tailscale_offline"
             return result
 
-        url = f"http://{node['host']}:{node['port']}/health"
+        url = f"http://{_format_url_host(node['host'])}:{node['port']}/health"
         status, data = _http_json(url, timeout=2.5)
         if status == 200:
             result["worker_reachable"] = True
@@ -240,7 +249,7 @@ class DispatchCoordinator:
         skip_permissions: bool = False,
     ) -> dict[str, Any]:
         host, port, token = self.resolve_node(node)
-        url = f"http://{host}:{port}/tasks"
+        url = f"http://{_format_url_host(host)}:{port}/tasks"
         body: dict[str, Any] = {
             "prompt": prompt,
             "mode": mode,
@@ -262,7 +271,7 @@ class DispatchCoordinator:
 
     def get_task_status(self, node: str, job_id: str) -> dict[str, Any]:
         host, port, token = self.resolve_node(node)
-        url = f"http://{host}:{port}/tasks/{job_id}"
+        url = f"http://{_format_url_host(host)}:{port}/tasks/{job_id}"
         status, data = _http_json(url, method="GET", token=token, timeout=10.0)
         return {"node": node, "http_status": status, **data}
 
@@ -273,13 +282,13 @@ class DispatchCoordinator:
         params: dict[str, Any] = {"limit": limit}
         if status_filter:
             params["status"] = status_filter
-        url = f"http://{host}:{port}/tasks?{urlencode(params)}"
+        url = f"http://{_format_url_host(host)}:{port}/tasks?{urlencode(params)}"
         status, data = _http_json(url, method="GET", token=token, timeout=10.0)
         return {"node": node, "http_status": status, **data}
 
     def cancel_task(self, node: str, job_id: str) -> dict[str, Any]:
         host, port, token = self.resolve_node(node)
-        url = f"http://{host}:{port}/tasks/{job_id}/cancel"
+        url = f"http://{_format_url_host(host)}:{port}/tasks/{job_id}/cancel"
         status, data = _http_json(url, method="POST", payload={}, token=token, timeout=10.0)
         return {"node": node, "http_status": status, **data}
 
